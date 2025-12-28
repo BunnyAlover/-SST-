@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""
+Сравнение систем распознавания речи для русскоязычных фрагментов фильмов.
+
+Используются три движка:
+- Whisper (или faster-whisper)
+- Vosk
+- Silero STT
+
+Для каждого аудиофайла измеряется:
+- время распознавания;
+- текст с таймстемпами (там, где это возможно);
+- наличие "опасных" слов (брань, угрозы и т.п.).
+
+Результаты сохраняются в виде JSON по каждому движку и единого CSV-файла.
+"""
+
+import csv
+import json
+import re
+import time
+import wave
+from pathlib import Path
+from typing import Dict, List, Any
+
+import whisper  # оригинальный Whisper; [web:41]
+from vosk import Model as VoskModel, KaldiRecognizer  # [web:46]
+
+import torch
+from silero import silero_stt  #  [web:36]
+
+
+AUDIO_DIR = Path("audio_fragments")
+RESULTS_DIR = Path("results")
+RESULTS_DIR.mkdir(exist_ok=True)
+
+# Папка с русской моделью Vosk [web:16][web:19]
+VOSK_MODEL_DIR = Path("models") / "vosk-ru"
+
+# Словарь "опасных" слов (очень простой, для демонстрации)
+DANGEROUS_WORDS = [
+    "убью", "сдохни", "убью тебя", 
+"сломаю", "урод", "тварь",
+    "сука", "блять", "блядь", "хуй", "пошел нахуй",
+]
+DANGEROUS_PATTERNS = [re.compile(rf"\b{w}\b", re.IGNORECASE) for w in DANGEROUS_WORDS]
+
+
+def transcribe_whisper(audio_path: Path) -> Dict[str, Any]:
+    """Транскрибация файла с помощью Whisper."""
+    model = whisper.load_model("small")  # можно "base"/"medium"/"large" [web:11][web:41]
+
+    t0 = time.time()
+    result = model.transcribe(str(audio_path), language="ru")
+    t1 = time.time()
+
+    segments: List[Dict[str, Any]] = []
+    for seg in result.get("segments", []):
+        segments.append(
+            {
+                "start": float(seg["start"]),
+                "end": float(seg["end"]),
+                "text": seg["text"],
+            }
+        )
+
+    return {
+        "engine": "whisper",
+        "file": audio_path.name,
+        "duration_sec": float(result.get("duration", 0.0)),
+        "runtime_sec": t1 - t0,
+        "segments": segments,
+    }
+
+
+def transcribe_vosk(audio_path: Path, model_dir: Path) -> Dict[str, Any]:
+    """Транскрибация файла с помощью Vosk."""
+    if not model_dir.exists():
+        raise RuntimeError(f"Vosk model not found at {model_dir}")
+
+    model = VoskModel(str(model_dir))  # [web:16][web:46]
+
+    wf = wave.open(str(audio_path), "rb")
+    if wf.getnchannels() != 1 or wf.getsampwidth() != 2:
+        raise RuntimeError("Audio must be WAV mono 16-bit (подготовить заранее).")
+
+    rec = KaldiRecognizer(model, wf.getframerate())
+    rec.SetWords(True)  # чтобы получить таймстемпы [web:46]
+
+    t0 = time.time()
+    results_json: List[Dict[str, Any]] = []
+
+    while True:
+        data = wf.readframes(4000)
+        if len(data) == 0:
+            break
+        if rec.AcceptWaveform(data):
+            part = json.loads(rec.Result())
+            results_json.append(part)
+
+    final = json.loads(rec.FinalResult())
+    results_json.append(final)
+    t1 = time.time()
+    wf.close()
+
+    segments: List[Dict[str, Any]] = []
+    for part in results_json:
+        if "result" not in part:
+            continue
+        words = part["result"]
+        if not words:
+            continue
+        start = float(words[0]["start"])
+        end = float(words[-1]["end"])
+        text = " ".join(w["word"] for w in words)
+        segments.append(
+            {
+                "start": start,
+                "end": end,
+                "text": text,
+            }
+        )
+
+    duration_sec = segments[-1]["end"] if segments else 0.0
+
+    return {
+        "engine": "vosk",
+        "file": audio_path.name,
+        "duration_sec": duration_sec,
+        "runtime_sec": t1 - t0,
+        "segments": segments,
+    }
+
+
+def transcribe_silero(audio_path: Path, device: str = "cpu") -> Dict[str, Any]:
+    """Транскрибация файла с помощью Silero STT (локальная модель)."""
+    dev = torch.device(device)
+    # Инициализация модели согласно документации пакета [web:36]
+    model, decoder, utils = silero_stt(language="ru", device=dev)
+    read_batch, split_into_batches, read_audio, prepare_model_input = utils
+
+    t0 = time.time()
+    test_files = [str(audio_path)]
+    batches = split_into_batches(test_files, batch_size=1)
+    input_ = prepare_model_input(read_batch(batches[0]), device=dev)
+    output = model(input_)
+    t1 = time.time()
+
+    segments: List[Dict[str, Any]] = []
+    # В базовом режиме считаем, что модель возвращает текст на весь файл целиком [web:36]
+    for example in output:
+        text = decoder(example.cpu())
+        segments.append(
+            {
+                "start": 0.0,
+                "end": None,
+                "text": text,
+            }
+        )
+
+    return {
+        "engine": "silero",
+        "file": audio_path.name,
+        "duration_sec": None,
+        "runtime_sec": t1 - t0,
+        "segments": segments,
+    }
+
+
+def analyze_dangerous_words(transcription: Dict[str, Any]) -> Dict[str, Any]:
+    """Простейший анализ: какие опасные слова встретились в тексте."""
+    text_full = " ".join(seg["text"] for seg in transcription["segments"])
+    found: List[str] = []
+
+    for pattern, word in zip(DANGEROUS_PATTERNS, DANGEROUS_WORDS):
+        if pattern.search(text_full):
+            found.append(word)
+
+    return {
+        "engine": transcription["engine"],
+        "file": transcription["file"],
+        "runtime_sec": transcription["runtime_sec"],
+        "dangerous_words_found": found,
+        "dangerous_count": len(found),
+    }
+
+
+def save_json(obj: Any, path: Path) -> None:
+    with path.open("w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+
+
+def main() -> None:
+    audio_files = sorted(AUDIO_DIR.glob("*.wav"))
+    if not audio_files:
+        print(f"Положите .wav файлы в {AUDIO_DIR} и перезапустите.")
+        return
+
+    summary_rows: List[Dict[str, Any]] = []
+
+    for audio_path in audio_files:
+        print(f"=== Обработка {audio_path.name} ===")
+
+        # Whisper
+        w_res = transcribe_whisper(audio_path)
+        save_json(w_res, RESULTS_DIR / f"whisper_{audio_path.stem}.json")
+        w_danger = analyze_dangerous_words(w_res)
+        summary_rows.append(
+            {
+                "file": audio_path.name,
+                "engine": "whisper",
+                "runtime_sec": round(w_res["runtime_sec"], 2),
+                "dangerous_count": w_danger["dangerous_count"],
+            }
+        )
+
+        # Vosk
+        v_res = transcribe_vosk(audio_path, VOSK_MODEL_DIR)
+        save_json(v_res, RESULTS_DIR / f"vosk_{audio_path.stem}.json")
+        v_danger = analyze_dangerous_words(v_res)
+        summary_rows.append(
+            {
+                "file": audio_path.name,
+                "engine": "vosk",
+                "runtime_sec": round(v_res["runtime_sec"], 2),
+                "dangerous_count": v_danger["dangerous_count"],
+            }
+        )
+
+        # Silero
+        s_res = transcribe_silero(audio_path, device="cpu")
+        save_json(s_res, RESULTS_DIR / f"silero_{audio_path.stem}.json")
+        s_danger = analyze_dangerous_words(s_res)
+        summary_rows.append(
+            {
+                "file": audio_path.name,
+                "engine": "silero",
+                "runtime_sec": round(s_res["runtime_sec"], 2),
+                "dangerous_count": s_danger["dangerous_count"],
+            }
+        )
+
+    # Сохраняем сводку в CSV
+    summary_path = RESULTS_DIR / "summary.csv"
+    with summary_path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(
+            f, fieldnames=["file", "engine", "runtime_sec", "dangerous_count"]
+        )
+        writer.writeheader()
+        writer.writerows(summary_rows)
+
+    print(f"Готово. Подробные результаты в папке {RESULTS_DIR}.")
+
+
+if __name__ == "__main__":
+    main()
